@@ -3,11 +3,13 @@ import os
 import json
 import requests
 from dataclasses import dataclass
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from langgraph.graph import StateGraph, END
 from huggingface_hub import InferenceClient
 from fastapi import FastAPI, Body
 from pydantic import BaseModel
+
+from Backup_portfolio_optimization import PortfolioEngine  # import your class with the run() function
 
 # ============= config ============
 HF_TOKEN = ""
@@ -74,6 +76,7 @@ class HFChatWrapper:
         """
         # call HF chat completion in the form you provided earlier
         try:
+            print("Invoking HF chat with messages:", messages)
             resp = self.client.chat.completions.create(model=self.model, messages=messages)
         except Exception as e:
             # bubble up useful detail
@@ -98,6 +101,9 @@ class HFChatWrapper:
             # fallback full repr
             return str(resp)
 
+
+
+
 # -----------------------
 # Sub-agents (ensure they return AgentState)
 # -----------------------
@@ -114,7 +120,7 @@ def build_insurance_agent():
 def build_goal_planner_agent():
     g = StateGraph(AgentState)
     def planner_logic(state: AgentState) -> AgentState:
-        reply = "[GoalPlannerAgent] Placeholder goal planner result."
+        reply = "__FORM__GOAL_PLANNING__"
         return AgentState(messages=state.messages + [{"role":"assistant","content": reply}], turns=state.turns+1)
     g.add_node("planner", planner_logic)
     g.set_entry_point("planner")
@@ -135,9 +141,14 @@ def build_portfolio_agent():
 # Supervisor + routing (normalize sub-agent output)
 # -----------------------
 SYSTEM_PROMPT = (
-    "You are a careful personal finance advisor. If you can answer directly, reply in plain text.\n"
-    "If you need to delegate, reply with EXACT JSON on a single line: {\"route\": \"insurance\"} or {\"route\": \"goal_planner\"} or {\"route\": \"portfolio\"}.\n"
-    "No extra explanation on the delegation line."
+       "You are a personal finance advisor. "
+    "You can either answer the user's question directly OR delegate to a specialist agent.\n\n"
+    "Delegation is ONLY allowed in these cases:\n"
+    "1. If the user asks about insurance → reply with JSON: {\"route\": \"insurance\"}\n"
+    "2. If the user asks about goal planning for one of these: Retirement, Car purchase, Home loan repayment → reply with JSON: {\"route\": \"goal_planner\"}\n"
+    "3. If the user asks about portfolio analysis, portfolio review, or portfolio rebalancing → reply with JSON: {\"route\": \"portfolio\"}\n\n"
+    "For ALL OTHER questions, do NOT delegate. Instead, answer directly in plain text.\n\n"
+    "IMPORTANT: When delegating, reply with ONLY the JSON object and nothing else."
 )
 
 def call_supervisor(state: AgentState, llm: HFChatWrapper, sub_agents: Dict[str, Any]) -> AgentState:
@@ -178,28 +189,62 @@ def build_supervisor_workflow(llm: HFChatWrapper):
     g.add_edge("supervisor", END)
     return g.compile()
 
-# # -----------------------
-# # CLI loop — normalize the result of app.invoke(...) every time
-# # -----------------------
-# def main():
-#     llm = HFChatWrapper(model=MODEL_ID, token=HF_TOKEN, provider=PROVIDER)
-#     app = build_supervisor_workflow(llm)
-#     state = AgentState(messages=[], turns=0)
 
-#     print("Multi-agent finance advisor ready (type 'exit' to quit).")
-#     while True:
-#         q = input("You: ")
-#         if q.strip().lower() in {"exit", "quit"}:
-#             break
-#         state.messages.append({"role":"user","content": q})
-#         raw = app.invoke(state)           # MAY be AgentState or dict
-#         state = normalize_state(raw)      # guarantee AgentState
-#         last = next((m for m in reversed(state.messages) if m.get("role") == "assistant"), None)
-#         if last:
-#             print("\nAssistant:\n" + last["content"] + "\n")
+def calculate_investment_plan(goal_data: dict) -> dict:
+    goal_type = goal_data.get("goal_type")
 
-# if __name__ == "__main__":
-#     main()
+    # Default assumptions
+    risk_free_rate = goal_data.get("risk_free_rate", 0.05)
+    inflation_rate = goal_data.get("inflation_rate", 0.06)
+    risk_tolerance = goal_data.get("risk_tolerance", "moderately conservative")
+
+    # Map goal-specific inputs → run() function inputs
+    if goal_type == "Car purchase":
+        target_amount = goal_data["cost"] - goal_data["down_payment"]
+        time_horizon = goal_data["years"]
+
+    elif goal_type == "Retirement":
+        target_amount = goal_data["goal_amount"]
+        time_horizon = goal_data["years"]
+
+    elif goal_type == "Home loan repayment":
+        target_amount = goal_data["loan_amount"]
+        time_horizon = goal_data["years"]
+
+    else:
+        return {"error": f"Unsupported goal type {goal_type}"}
+
+
+    engine = PortfolioEngine(
+        target_amount=target_amount, 
+        time_horizon=time_horizon, 
+        risk_tolerance=risk_tolerance
+        )
+    result = engine.run()
+    
+    return summarize_investment_plan(result)
+
+
+def summarize_investment_plan(plan: dict) -> str:
+    weights = ", ".join(
+        [f"{ticker}: {weight*100:.1f}%" for ticker, weight in plan["weights"].items()]
+    )
+    perf = plan["performance"]
+
+    return (
+        f"Based on your inputs, here’s a tailored investment strategy:\n\n"
+        f"- Portfolio Allocation → {weights}\n"
+        f"- Expected Annual Return → {perf['expected_return']*100:.2f}%\n"
+        f"- Volatility → {perf['volatility']*100:.2f}%\n"
+        f"- Sharpe Ratio → {perf['sharpe_ratio']:.2f}\n\n"
+        f"💰 To achieve your goal:\n"
+        f"- Required Monthly SIP → ₹{plan['monthly_sip_required']:.0f}\n"
+        f"- Lump Sum Investment → ₹{plan['lumpsum_investment_required']:.0f}\n\n"
+        f"📈 Over your investment horizon, you can expect about "
+        f"{plan['expected_return_forecasted']*100:.1f}% returns.\n\n"
+        f"✅ This plan balances growth and risk. Review periodically."
+    )
+
 
 
 # -----------------------
@@ -213,16 +258,75 @@ graph = build_supervisor_workflow(llm)
 class ChatRequest(BaseModel):
     question: str
     history: list = []
+    form_data: Optional[dict] = None  # New optional field for form data
 
 class ChatResponse(BaseModel):
     answer: str
     history: list
+    flag: Optional[str] = None
 
 @app.post("/chat", response_model=ChatResponse)
 def chat_endpoint(req: ChatRequest = Body(...)):
-    state = AgentState(messages=req.history + [{"role": "user", "content": req.question}], turns=len(req.history))
-    result = graph.invoke(state)
-    result = normalize_state(result)
-    last = next((m for m in reversed(result.messages) if m["role"] == "assistant"), None)
-    answer = last["content"] if last else ""
-    return ChatResponse(answer=answer, history=result.messages)
+
+    print("req:", req)
+    if hasattr(req, 'form_data') and req.form_data is not None:
+        print("inside the formdata condition", req.form_data.keys())
+        summary = calculate_investment_plan(req.form_data)
+        print("Generated Summary:", summary)
+        new_history = req.history + [
+            {"role": "user", "content": f"Submitted goal planning form: {req.form_data}"},
+            {"role": "assistant", "content": summary}
+        ]
+        return ChatResponse(answer=summary, history=new_history, flag=None)
+    else:
+        # Combine previous history with new user message
+        messages = req.history + [{"role": "user", "content": req.question}]
+        # Only send the last assistant+user pair and the new user message to the LLM
+        # This ensures the LLM always sees the latest user message at the end
+
+        context_for_llm = get_llm_context(messages)
+
+        print("context_for_llm:", context_for_llm)
+        state = AgentState(messages=context_for_llm, turns=len(messages))
+        result = graph.invoke(state)
+        result = normalize_state(result)
+        print("result:", result)
+        last = next((m for m in reversed(result.messages) if m["role"] == "assistant"), None)
+        answer = last["content"] if last else ""
+        print("Found answer ", answer)
+        # 👇 detect special token
+        special_flag = None
+        if answer == "__FORM__GOAL_PLANNING__":
+            print("Detected special goal planning form trigger.")
+            special_flag = "goal_planner_form"
+            print("special_flag:", special_flag)
+        # Update the full history for the frontend (full, untruncated)
+        updated_history = messages + ([{"role": "assistant", "content": answer}] if answer else [])
+        return ChatResponse(answer=answer, history=updated_history, flag=special_flag)
+# -----------------------
+# Helper: LLM context window extraction
+# -----------------------
+def get_llm_context(messages, max_assistant_len=1000):
+    """
+    Returns the context window for the LLM: last assistant+user pair and new user message.
+    Truncates the assistant's message if too long.
+    """
+    print("[get_llm_context] Input messages:", messages)
+    context = []
+    for i in range(len(messages) - 2, -1, -1):
+        if messages[i]["role"] == "assistant":
+            context = messages[i:]
+            print(f"[get_llm_context] Found last assistant at index {i}, context window: {context}")
+            break
+    if not context:
+        context = messages[-2:]
+        print("[get_llm_context] No assistant found, using last two messages:", context)
+    # Truncate assistant message if needed
+    if context and context[0]["role"] == "assistant":
+        assistant_msg = context[0]["content"]
+        if len(assistant_msg) > max_assistant_len:
+            print(f"[get_llm_context] Truncating assistant message from {len(assistant_msg)} to {max_assistant_len} characters.")
+            truncated_msg = assistant_msg[:max_assistant_len] + "... [truncated]"
+            context = ([{"role": "assistant", "content": truncated_msg}] + context[1:])
+    print("[get_llm_context] Final context_for_llm:", context)
+    return context

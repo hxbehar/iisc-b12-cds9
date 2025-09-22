@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from Backup_portfolio_optimization import PortfolioEngine  # import your class with the run() function
 
 # ============= config ============
-HF_TOKEN = ""
+HF_TOKEN = os.getenv("HUGGINGFACEHUB_API_TOKEN", "")
 if not HF_TOKEN:
     raise RuntimeError("Set HUGGINGFACEHUB_API_TOKEN in environment before running.")
 
